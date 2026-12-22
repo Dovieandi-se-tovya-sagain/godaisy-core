@@ -2291,8 +2291,18 @@ const TIDE_LOOKBACK_S = 14 * 3600;
 async function fetchWorldTides(
   lat: number,
   lon: number,
-  days: number = 7
+  days: number = 7,
+  options: { refreshDays?: number } = {}
 ): Promise<WorldTidesResponse | null> {
+  // refreshDays > 0 switches to a "fetch ahead" mode for batch callers (the
+  // Findr ingest, ~324 rectangles several times a day). Tide extremes are
+  // harmonic predictions, so re-buying them daily is wasted credit: instead
+  // fetch `days + refreshDays`, reuse the row for `refreshDays`, and trim
+  // past extremes on read so the caller still sees >= ~6 days ahead.
+  const refreshDays = Math.max(0, Math.floor(options.refreshDays ?? 0));
+  const fetchDays = days + refreshDays;
+  const ttlMs = (refreshDays > 0 ? refreshDays : 1) * 24 * 60 * 60 * 1000;
+
   const WORLDTIDES_API_KEY = process.env.WORLDTIDES_API_KEY;
 
   if (!WORLDTIDES_API_KEY) {
@@ -2315,13 +2325,21 @@ async function fetchWorldTides(
     // **PHASE 2.1: Check cache first**
     const supabase = getSupabaseServerClient();
 
-    const { data: cachedData, error: cacheError } = await supabase
+    const oldestStart = new Date(Date.now() - refreshDays * 24 * 60 * 60 * 1000)
+      .toISOString()
+      .split('T')[0];
+
+    let cacheQuery = supabase
       .from('tide_cache')
       .select('extremes, datum, expires_at')
       .eq('lat_bucket', latBucket)
       .eq('lon_bucket', lonBucket)
-      .eq('start_date', startDate)
-      .eq('days', days)
+      .eq('days', fetchDays);
+    cacheQuery = refreshDays > 0
+      ? cacheQuery.gte('start_date', oldestStart)
+      : cacheQuery.eq('start_date', startDate);
+
+    const { data: cachedData, error: cacheError } = await cacheQuery
       .gte('expires_at', new Date().toISOString()) // Not expired
       .order('cached_at', { ascending: false })
       .limit(1)
@@ -2340,8 +2358,12 @@ async function fetchWorldTides(
         expires_at: cachedData.expires_at,
       });
 
+      const nowSec = Math.floor(Date.now() / 1000);
+      const cachedExtremes = cachedData.extremes as WorldTidesExtreme[];
       return {
-        extremes: cachedData.extremes as WorldTidesExtreme[],
+        extremes: refreshDays > 0
+          ? cachedExtremes.filter((e) => e.dt >= nowSec - TIDE_LOOKBACK_S) // keep the turn just gone, as the daily path does
+          : cachedExtremes,
         datum: cachedData.datum || 'CD',
       };
     }
@@ -2360,7 +2382,12 @@ async function fetchWorldTides(
     url.searchParams.set('lat', String(lat));
     url.searchParams.set('lon', String(lon));
     url.searchParams.set('start', String(windowStart));
-    url.searchParams.set('length', String(days * 86400 + TIDE_LOOKBACK_S));
+    // Fetch-ahead mode: length is fetchDays (not fetchDays + lookback) so a 14-day
+    // request stays well inside the 1-credit-per-7-days tier. Costs 2 credits.
+    url.searchParams.set(
+      'length',
+      String(refreshDays > 0 ? fetchDays * 86400 : days * 86400 + TIDE_LOOKBACK_S)
+    );
     url.searchParams.set('datum', 'CD');
     url.searchParams.set('localtime', '');
     url.searchParams.set('key', WORLDTIDES_API_KEY);
@@ -2374,7 +2401,7 @@ async function fetchWorldTides(
           'User-Agent': 'WotNow/1.0',
         },
       },
-      JSON.stringify({ days })
+      JSON.stringify({ days: fetchDays })
     );
 
     if (!response.ok) {
@@ -2391,7 +2418,7 @@ async function fetchWorldTides(
 
     // **PHASE 2.1: Store in cache for future requests**
     try {
-      const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 24 hours from now
+      const expiresAt = new Date(Date.now() + ttlMs).toISOString(); // 24h default, refreshDays in fetch-ahead mode
 
       await supabase
         .from('tide_cache')
@@ -2400,7 +2427,7 @@ async function fetchWorldTides(
             lat_bucket: latBucket,
             lon_bucket: lonBucket,
             start_date: startDate,
-            days,
+            days: fetchDays,
             extremes: data.extremes,
             datum: data.datum || 'CD',
             expires_at: expiresAt,

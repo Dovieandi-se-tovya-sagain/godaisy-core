@@ -864,7 +864,10 @@ export async function ingestRectangle(
   let tideSource: 'worldtides' | 'noaa' | 'stormglass' | 'none' = 'none';
 
   // 1. Try WorldTides first (FREE, global coverage)
-  const worldTidesData = await fetchWorldTides(lat, lon, 7);
+  // refreshDays: 7 -> fetch 14 days (2 credits) and reuse it for a week, instead of
+  // 1 credit per rectangle per day. Credit use went from ~50/month to ~7,600/month
+  // when this path started working on 2026-08-05; this cuts it by about 70%.
+  const worldTidesData = await fetchWorldTides(lat, lon, 7, { refreshDays: 7 });
   if (worldTidesData && worldTidesData.extremes && worldTidesData.extremes.length > 0) {
     tideData = worldTidesData.extremes.map(e => ({
       time: e.date,
